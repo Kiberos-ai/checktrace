@@ -75,3 +75,8 @@ warn_unused_ignores = true
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# Put the working tree ahead of site-packages. Once checktrace is installed
+# somewhere — and it now is, on the machine that develops it — a bare `pytest`
+# imports the RELEASED package and reports green on code the run never touched.
+# tests/test_source_under_test.py holds this honest.
+pythonpath = ["src"]
