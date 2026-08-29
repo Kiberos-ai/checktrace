@@ -91,18 +91,57 @@ class TraceEntry:
 # =============================================================================
 
 
+def _parse_retry_after(response: Any) -> float:
+    """Parse Retry-After header from an HTTP response.
+
+    Returns seconds to wait. Falls back to 60s if header is missing or invalid.
+    """
+    raw = response.headers.get("retry-after", "")
+    if not raw:
+        return 60.0
+    try:
+        return max(float(raw), 1.0)
+    except (ValueError, TypeError):
+        return 60.0
+
+
 class AdaptiveTracingManager:
     """Background manager that polls TracHub /tracing/config for adaptive sampling.
 
     Implements CR-04, CR-05: SDK config polling with ETag + jitter, should_trace() gate.
     Implements CN-02: Background daemon thread, does not block main thread.
     Implements CN-04: Fails to COLD (rate=0.0) when TracHub unreachable.
+    Implements CR-07: X-TraceHub-Client header on every request.
+    Implements CR-08: Honour Retry-After, exponential backoff on errors.
     """
 
-    def __init__(self, base_url: str, secret: str = "", timeout: float = 5.0):
+    # Long-poll: server holds up to 30s; request timeout must exceed that
+    _LONG_POLL_WAIT = 30
+    _LONG_POLL_TIMEOUT = 35.0
+    _MAX_BACKOFF = 300  # 5 minutes cap
+
+    # Floor between two requests, whatever the previous one answered. TraceHub
+    # answers 200 IMMEDIATELY whenever our ETag does not match its own, and its
+    # ETag moves every time a correlation changes sampling state — so a client
+    # that looped straight back on 200 would hammer the server in a tight loop,
+    # which is the busy polling long-polling exists to remove.
+    _MIN_POLL_INTERVAL = 1.0
+    _MIN_POLL_JITTER = 0.5
+
+    def __init__(
+        self,
+        base_url: str,
+        secret: str = "",
+        timeout: float = 5.0,
+        project_name: str = "default",
+        default_source_id: str = "XX",
+    ):
         self.base_url = base_url.rstrip("/")
         self.secret = secret
         self.timeout = timeout
+
+        # CR-07: client identification header
+        self._client_id = f"{_HOSTNAME}:{project_name}:{default_source_id}"
 
         self._hot_correlations: Dict[str, float] = {}  # corr_id -> rate
         self._default_rate: float = 0.0  # COLD rate (fail-safe)
@@ -115,48 +154,117 @@ class AdaptiveTracingManager:
         self._thread.start()
 
     def _poll_loop(self):
-        """Poll /tracing/config with jitter 25-35s."""
+        """Long-poll /tracing/config with ETag; backoff on errors."""
         import random
+        import sys
+
+        backoff = 0  # current backoff seconds (0 = no backoff)
 
         while self._running:
             try:
-                self._fetch_config()
+                started = time.time()
+                status = self._fetch_config()
+
+                if status == 0:
+                    # httpx is not installed, so no request can ever succeed.
+                    # Spinning here would burn a thread forever for nothing.
+                    return
+
+                if status == 200:
+                    # Fresh config. The server may have held the connection up
+                    # to _LONG_POLL_WAIT — or answered at once because our ETag
+                    # did not match. Only the floor below tells the two apart.
+                    backoff = 0
+                elif status == 304:
+                    # Config unchanged after a full wait; a little jitter keeps
+                    # a fleet of clients from re-arriving in lockstep.
+                    backoff = 0
+                    self._interruptible_sleep(random.random() * 5)
+                elif status == 429:
+                    # CN-04: never retry immediately after 429. _fetch_config
+                    # has already slept for the server's Retry-After.
+                    backoff = 0
+                else:
+                    # Unexpected status — treat as transient error
+                    backoff = min(max(backoff * 2, 1), self._MAX_BACKOFF)
+                    self._interruptible_sleep(backoff)
+
+                self._enforce_poll_floor(started)
+
             except Exception as e:
-                # CN-04: Fail to COLD on any error
+                # CN-04: Fail to COLD on any network/parse error
                 with self._lock:
                     self._hot_correlations = {}
                     self._default_rate = 0.0
-                print(f"[CheckTrace] Adaptive config poll failed: {e}")
+                backoff = min(max(backoff * 2, 1), self._MAX_BACKOFF)
+                print(
+                    f"[TracHub] Connection lost ({type(e).__name__}: {e}), "
+                    f"retrying in {backoff}s",
+                    file=sys.stderr,
+                )
+                self._interruptible_sleep(backoff)
 
-            # Jitter: 25-35 seconds (DB-02)
-            sleep_time = 25 + random.random() * 10
-            # Sleep in small increments to allow quick shutdown
-            deadline = time.time() + sleep_time
-            while self._running and time.time() < deadline:
-                time.sleep(0.5)
+    def _interruptible_sleep(self, seconds: float) -> None:
+        """Sleep in small increments to allow quick shutdown."""
+        deadline = time.time() + seconds
+        while self._running and time.time() < deadline:
+            time.sleep(min(0.5, max(deadline - time.time(), 0.01)))
 
-    def _fetch_config(self):
-        """Fetch /tracing/config with ETag support."""
+    def _enforce_poll_floor(self, started: float) -> None:
+        """Hold the round to a minimum length, however fast the server replied.
+
+        A round that already took its time costs nothing here; one the server
+        answered instantly is what this exists for.
+        """
+        import random
+
+        floor = self._MIN_POLL_INTERVAL + random.random() * self._MIN_POLL_JITTER
+        remaining = floor - (time.time() - started)
+        if remaining > 0:
+            self._interruptible_sleep(remaining)
+
+    def _fetch_config(self) -> int:
+        """Fetch /tracing/config with long-poll + ETag support.
+
+        Returns HTTP status code (200, 304, 429, or other).
+        On 429 sleeps for Retry-After before returning.
+        Raises on network errors.
+        """
+        import sys
+
         if not HTTPX_AVAILABLE:
-            return
+            return 0
 
-        headers: Dict[str, str] = {}
+        headers: Dict[str, str] = {
+            "X-TraceHub-Client": self._client_id,
+            "Prefer": f"wait={self._LONG_POLL_WAIT}",
+        }
         if self.secret:
             headers["X-TraceHub-Secret"] = self.secret
         if self._last_etag:
             headers["If-None-Match"] = f'"{self._last_etag}"'
 
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self._LONG_POLL_TIMEOUT) as client:
             response = client.get(
                 f"{self.base_url}/tracing/config",
                 headers=headers,
             )
 
             if response.status_code == 304:
-                return  # Config unchanged
+                return 304  # Config unchanged
+
+            if response.status_code == 429:
+                # CR-08: Honour Retry-After
+                retry_after = _parse_retry_after(response)
+                print(
+                    f"[TracHub] Rate limited by server, retrying in {retry_after}s",
+                    file=sys.stderr,
+                )
+                self._interruptible_sleep(retry_after)
+                return 429
 
             if response.status_code != 200:
-                return
+                return response.status_code
 
             data = response.json()
 
@@ -171,6 +279,8 @@ class AdaptiveTracingManager:
                 etag = data.get("etag")
                 if etag:
                     self._last_etag = str(etag)
+
+            return 200
 
     def should_trace(self, corr_id: str) -> bool:
         """Fast local check: should this correlation be traced?
@@ -231,9 +341,20 @@ class TraceHubClient:
         self.enabled = config.enabled
         self.project_name = config.project_name
 
+        # CR-07: client identification header
+        self._client_id = f"{_HOSTNAME}:{config.project_name}:{config.default_source_id}"
+        # CR-08: backoff tracking for 429 responses
+        self._backoff_until: float = 0.0
+
         self._adaptive: Optional[AdaptiveTracingManager] = None
         if config.adaptive_tracing and HTTPX_AVAILABLE and self.base_url and self.enabled:
-            self._adaptive = AdaptiveTracingManager(self.base_url, self.secret, self.timeout)
+            self._adaptive = AdaptiveTracingManager(
+                self.base_url,
+                self.secret,
+                self.timeout,
+                project_name=config.project_name,
+                default_source_id=config.default_source_id,
+            )
 
         self._queue: Queue[TraceEntry] = Queue()
         self._running = True
@@ -255,12 +376,19 @@ class TraceHubClient:
         """Background loop that batches and sends traces.
 
         Runs until _running is False and queue is empty.
+        Respects _backoff_until for 429 rate-limit pauses (CR-08, CN-04).
         """
         batch: List[TraceEntry] = []
         last_flush = time.time()
 
         while self._running or not self._queue.empty():
             try:
+                # CR-08: honour backoff from 429 responses
+                now = time.time()
+                if now < self._backoff_until:
+                    time.sleep(min(self._backoff_until - now, 0.5))
+                    continue
+
                 try:
                     entry = self._queue.get(timeout=0.1)
                     batch.append(entry)
@@ -287,11 +415,15 @@ class TraceHubClient:
         """Send batch of traces to TraceHub.
 
         Implements CR-06 and CN-03: NEVER raises exceptions.
+        Implements CR-07: X-TraceHub-Client header on every request.
+        Implements CR-08: Honour Retry-After on 429 responses.
         All errors are caught, logged, and swallowed.
 
         Args:
             batch: List of TraceEntry objects to send
         """
+        import sys
+
         if not batch:
             return
 
@@ -304,7 +436,9 @@ class TraceHubClient:
                 entry.project_name = self.project_name
 
         payload = {"traces": [t.to_dict() for t in batch]}
-        headers = {}
+        headers: Dict[str, str] = {
+            "X-TraceHub-Client": self._client_id,
+        }
         if self.secret:
             headers["X-TraceHub-Secret"] = self.secret
 
@@ -318,6 +452,15 @@ class TraceHubClient:
                     )
                     if response.status_code == 200:
                         return
+                    elif response.status_code == 429:
+                        # CR-08, CN-04: honour Retry-After, never retry immediately
+                        retry_after = _parse_retry_after(response)
+                        self._backoff_until = time.time() + retry_after
+                        print(
+                            f"[TracHub] Rate limited, retrying in {retry_after}s",
+                            file=sys.stderr,
+                        )
+                        return  # Don't retry this batch now; sender_loop will pause
                     elif response.status_code in (401, 403):
                         print(
                             f"[CheckTrace] Auth failed: {response.status_code} - "
