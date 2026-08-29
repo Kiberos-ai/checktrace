@@ -27,8 +27,23 @@ def test_the_suite_imports_this_tree_and_not_an_installed_copy():
 
 def test_the_imported_version_matches_the_one_this_tree_declares():
     declared = (REPO_SRC / "checktrace" / "__init__.py").read_text()
-    line = next(l for l in declared.splitlines() if l.startswith("__version__"))
-    in_tree = line.split("=", 1)[1].strip().strip('"').strip("'")
+    lines = [l for l in declared.splitlines() if l.startswith("__version__")]
+
+    # A guard whose own premise breaks must say so, not raise a bare parse
+    # error: read as a failure, StopIteration says nothing about what to fix.
+    assert lines, (
+        f"no __version__ line found in {REPO_SRC}/checktrace/__init__.py, so "
+        f"this check has nothing to compare against and is guarding nothing. "
+        f"The version is declared there and read from there by hatchling "
+        f"([tool.hatch.version] in pyproject.toml) — if it moved, move this too."
+    )
+
+    in_tree = lines[0].split("=", 1)[1].strip().strip('"').strip("'")
+    assert in_tree, (
+        f"the __version__ line in {REPO_SRC}/checktrace/__init__.py parses to "
+        f"an empty string, so any imported version would match it and this "
+        f"check would pass while guarding nothing"
+    )
     assert checktrace.__version__ == in_tree, (
         f"imported version {checktrace.__version__} does not match the "
         f"{in_tree} this tree declares — the suite is reading a different build"
