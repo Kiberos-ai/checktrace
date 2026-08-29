@@ -4,7 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "checktrace"
-version = "0.3.0"
+# Single source of truth: __version__ in src/checktrace/__init__.py.
+# Declaring it here as well let the two drift — the module said 1.0.0 while
+# this file and the built wheels said 0.3.0.
+dynamic = ["version"]
 description = "Python SDK for distributed tracing via TraceHub"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -48,6 +51,9 @@ checktrace = "checktrace.cli:app"
 [project.urls]
 Homepage = "https://muid.io"
 Repository = "https://github.com/muid-io/checktrace"
+
+[tool.hatch.version]
+path = "src/checktrace/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/checktrace"]
